@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM JSON Output Checker - Venkata Ratish</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #170b2e; color: #f2edfb; }
+  main { max-width: 760px; margin: 0 auto; padding: 28px 18px 48px; }
+  h1 { font-size: 30px; margin: 0 0 6px; }
+  .eyebrow { color: #ff961e; font-weight: 700; letter-spacing: .08em; font-size: 13px; }
+  p { line-height: 1.55; color: #c9bce4; }
+  .card { background: #221040; border: 1px solid #3a1f6e; border-radius: 14px; padding: 18px; margin: 16px 0; }
+  .samples button { background: #2e1757; color: #f2edfb; border: 1px solid #4a2b8a;
+    border-radius: 999px; padding: 8px 14px; margin: 0 6px 8px 0; cursor: pointer; font-size: 14px; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 150px; margin-top: 10px;
+    background: #120826; color: #f2edfb; border: 1px solid #3a1f6e; border-radius: 10px;
+    padding: 12px; font-family: ui-monospace, monospace; font-size: 14px; }
+  #run { background: #ff961e; color: #14100a; border: 0; border-radius: 999px;
+    padding: 12px 26px; font-weight: 800; font-size: 16px; cursor: pointer; margin-top: 14px; }
+  .verdict { font-size: 22px; font-weight: 800; margin: 18px 0 4px; }
+  .verdict span { color: #ffb15e; }
+  .line { border-top: 1px solid #3a1f6e; padding: 10px 0; line-height: 1.5; }
+  .small { font-size: 14px; color: #a48fc9; }
+  a { color: #ff961e; }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">LLM RELIABILITY &bull; PYTHON &bull; LIVE DEMO</div>
+  <h1>LLM JSON Output Checker</h1>
+  <p>An LLM can return text that looks like JSON and still break
+  the code after it. A missing field. A number sent as a string.
+  &quot;High&quot; where the code expects &quot;high&quot;. I built a small
+  checker for that moment, before downstream code trusts it.</p>
+  <p>The schema here is for a support-ticket extractor: category,
+  priority, confidence, summary, needs_human, optional tags.
+  Pick a fictional sample, or paste your own output.</p>
+
+  <div class="card">
+    <div class="samples" id="samples"></div>
+    <textarea id="raw" aria-label="Raw model output"></textarea>
+    <button id="run">Check this output</button>
+    <div id="report"></div>
+  </div>
+
+  <p>Honest v1: plain rules, fictional samples, no real model
+  called. It checks the shape of the output, not whether the
+  summary is right about the ticket.</p>
+  <p><a href="https://github.com/Venkataratish/llm-json-output-checker">See the code on GitHub</a>
+  &middot; <a href="https://venkataratish.github.io/">My portfolio</a></p>
+</main>
+
+<script>
+// Same checks as the Python version, same fictional samples.
+const SCHEMA = {
+  category: { type: "string", required: true, allowed: ["billing", "technical", "account", "other"] },
+  priority: { type: "string", required: true, allowed: ["low", "medium", "high"] },
+  confidence: { type: "number", required: true, min: 0, max: 1 },
+  summary: { type: "string", required: true },
+  needs_human: { type: "boolean", required: true },
+  tags: { type: "list", required: false }
+};
+const SAMPLES = [
+  { id: "output-01", label: "Clean output", raw: '{"category": "billing", "priority": "high", "confidence": 0.92, "summary": "Customer was charged twice for the same month.", "needs_human": true, "tags": ["refund", "duplicate-charge"]}' },
+  { id: "output-03", label: "Wrapped in a fence", raw: '```json\n{"category": "account", "priority": "medium", "confidence": 0.77, "summary": "User cannot reset the password.", "needs_human": false}\n```' },
+  { id: "output-05", label: "Trailing comma", raw: '{"category": "billing", "priority": "medium", "confidence": 0.88, "summary": "Invoice total looks wrong.", "needs_human": true,}' },
+  { id: "output-06", label: "Missing field", raw: '{"category": "technical", "confidence": 0.9, "summary": "Export button does nothing.", "needs_human": true}' },
+  { id: "output-07", label: "Number as string", raw: '{"category": "account", "priority": "high", "confidence": "0.9", "summary": "Login keeps failing after the update.", "needs_human": true}' },
+  { id: "output-08", label: "Wrong value, twice", raw: '{"category": "billing", "priority": "High", "confidence": 1.4, "summary": "Refund has not arrived yet.", "needs_human": true}' }
+];
+
+function typeName(v) {
+  if (typeof v === "boolean") return "boolean";
+  if (typeof v === "number") return "number";
+  if (typeof v === "string") return "string";
+  if (Array.isArray(v)) return "list";
+  if (v !== null && typeof v === "object") return "object";
+  return "null";
+}
+
+function extractJson(raw) {
+  const text = raw.trim();
+  try { return { parsed: JSON.parse(text) }; } catch (e) { var firstError = e; }
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  if (fenced) {
+    try { return { parsed: JSON.parse(fenced[1]), note: "JSON is wrapped in a markdown fence" }; }
+    catch (e) { /* fall through */ }
+  }
+  const start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    try { return { parsed: JSON.parse(text.slice(start, end + 1)), note: "extra text around the JSON" }; }
+    catch (e) { /* fall through */ }
+  }
+  return { error: "not valid JSON (" + firstError.message + ")" };
+}
+
+function checkOutput(raw) {
+  const problems = [], warnings = [];
+  const found = extractJson(raw);
+  if (found.error) return { verdict: "fail", problems: [found.error], warnings };
+  if (found.note) warnings.push(found.note + ", strict JSON.parse would fail on the raw text");
+  const parsed = found.parsed;
+  if (typeName(parsed) !== "object") {
+    return { verdict: "fail", problems: ["top level is a " + typeName(parsed) + ", expected an object"], warnings };
+  }
+  for (const field of Object.keys(SCHEMA)) {
+    const rule = SCHEMA[field];
+    if (!(field in parsed)) {
+      if (rule.required) problems.push("missing required field: " + field);
+      continue;
+    }
+    const value = parsed[field], actual = typeName(value);
+    if (actual !== rule.type) {
+      problems.push(field + " is a " + actual + ", expected a " + rule.type + " (" + JSON.stringify(value) + ")");
+      continue;
+    }
+    if (rule.type === "string" && !value.trim()) problems.push(field + " is an empty string");
+    if (rule.allowed && !rule.allowed.includes(value)) {
+      problems.push(field + " is " + JSON.stringify(value) + ", allowed values are " + rule.allowed.join(", "));
+    }
+    if ("min" in rule && value < rule.min) problems.push(field + " is " + value + ", below the minimum " + rule.min);
+    if ("max" in rule && value > rule.max) problems.push(field + " is " + value + ", above the maximum " + rule.max);
+    if (field === "tags" && !value.every(t => typeof t === "string")) {
+      problems.push("tags should be a list of strings");
+    }
+  }
+  for (const field of Object.keys(parsed)) {
+    if (!(field in SCHEMA)) warnings.push("unknown field the schema does not expect: " + field);
+  }
+  const verdict = problems.length ? "fail" : (warnings.length ? "review" : "pass");
+  return { verdict, problems, warnings };
+}
+
+const rawBox = document.getElementById("raw");
+const samplesBox = document.getElementById("samples");
+SAMPLES.forEach(sample => {
+  const btn = document.createElement("button");
+  btn.textContent = sample.label;
+  btn.onclick = () => { rawBox.value = sample.raw; run(); };
+  samplesBox.appendChild(btn);
+});
+rawBox.value = SAMPLES[0].raw;
+
+function run() {
+  const report = checkOutput(rawBox.value);
+  let html = '<div class="verdict">Verdict: <span>' + report.verdict.toUpperCase() + "</span></div>";
+  if (!report.problems.length && !report.warnings.length) {
+    html += '<div class="line">Nothing to flag. Downstream code can use this as is.</div>';
+  }
+  report.problems.forEach(p => { html += '<div class="line">Problem: ' + p + "</div>"; });
+  report.warnings.forEach(w => { html += '<div class="line">Warning: ' + w + "</div>"; });
+  document.getElementById("report").innerHTML = html;
+}
+document.getElementById("run").onclick = run;
+run();
+</script>
+</body>
+</html>
